@@ -219,6 +219,19 @@ static const char *const compat_hwcap2_str[] = {
 };
 #endif /* CONFIG_COMPAT */
 
+/*
+ * Optional "model name" line, e.g. cpuinfo_model="Qualcomm Snapdragon 870".
+ * Desktop tools (GNOME About, libgtop) look for this key and show nothing
+ * on arm64 without it.
+ */
+static char *cpuinfo_model;
+static int __init cpuinfo_model_setup(char *str)
+{
+	cpuinfo_model = str;
+	return 1;
+}
+__setup("cpuinfo_model=", cpuinfo_model_setup);
+
 static int c_show(struct seq_file *m, void *v)
 {
 	int j;
@@ -233,6 +246,8 @@ static int c_show(struct seq_file *m, void *v)
 	 * "processor".  Give glibc what it expects.
 	 */
 	seq_printf(m, "processor\t: %d\n", cpu);
+	if (cpuinfo_model && *cpuinfo_model)
+		seq_printf(m, "model name\t: %s\n", cpuinfo_model);
 	if (compat)
 		seq_printf(m, "model name\t: ARMv8 Processor rev %d (%s)\n",
 			   MIDR_REVISION(midr), COMPAT_ELF_PLATFORM);
