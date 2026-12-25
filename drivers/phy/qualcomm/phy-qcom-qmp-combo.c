@@ -3560,6 +3560,16 @@ static bool qmp_combo_configure_dp_mode(struct qmp_combo *qmp)
 	return reverse;
 }
 
+/*
+ * At HBR3 feed the DISPCC pixel RCG with VCO/4 (2025 MHz)
+ * instead of VCO/6 (1350 MHz). The MND divider can only output up to half
+ * its input, so /6 caps the DP pixel clock at 675 MHz. Must match
+ * msm.dp_hbr3_pixdiv=4. Applied at the next link training.
+ */
+static bool dp_hbr3_pixdiv4;
+module_param(dp_hbr3_pixdiv4, bool, 0644);
+MODULE_PARM_DESC(dp_hbr3_pixdiv4, "HBR3: DP pixel source = VCO/4 instead of VCO/6");
+
 static int qmp_v3_configure_dp_clocks(struct qmp_combo *qmp)
 {
 	const struct phy_configure_opts_dp *dp_opts = &qmp->dp_opts;
@@ -3583,12 +3593,18 @@ static int qmp_v3_configure_dp_clocks(struct qmp_combo *qmp)
 	case 8100:
 		phy_vco_div = 0x0;
 		pixel_freq = 8100000000UL / 6;
+		if (dp_hbr3_pixdiv4) {
+			phy_vco_div = 0x2;
+			pixel_freq = 8100000000UL / 4;
+		}
 		break;
 	default:
 		/* Other link rates aren't supported */
 		return -EINVAL;
 	}
 	writel(phy_vco_div, qmp->dp_dp_phy + cfg->regs[QPHY_DP_PHY_VCO_DIV]);
+	pr_info("qmp dp: link %u vco_div 0x%x pixel src %lu\n",
+		dp_opts->link_rate, phy_vco_div, pixel_freq);
 
 	clk_set_rate(qmp->dp_link_hw.clk, dp_opts->link_rate * 100000);
 	clk_set_rate(qmp->dp_pixel_hw.clk, pixel_freq);
@@ -4619,6 +4635,7 @@ static int qmp_dp_pixel_clk_determine_rate(struct clk_hw *hw, struct clk_rate_re
 	case 1620000000UL / 2:
 	case 2700000000UL / 2:
 	/* 5.4 and 8.1 GHz are same link rate as 2.7GHz, i.e. div 4 and div 6 */
+	case 8100000000UL / 4:
 		return 0;
 	default:
 		return -EINVAL;
@@ -4641,7 +4658,7 @@ static unsigned long qmp_dp_pixel_clk_recalc_rate(struct clk_hw *hw, unsigned lo
 	case 5400:
 		return 5400000000UL / 4;
 	case 8100:
-		return 8100000000UL / 6;
+		return dp_hbr3_pixdiv4 ? 8100000000UL / 4 : 8100000000UL / 6;
 	default:
 		return 0;
 	}
