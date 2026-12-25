@@ -1126,7 +1126,15 @@ static int core_get_v4(struct venus_core *core)
 	if (legacy_binding)
 		return 0;
 
-	ret = devm_pm_opp_set_clkname(dev, "core");
+	/*
+	 * The OPP table lists the MVS0 rates (240/338/366/444MHz).  "core" is
+	 * the MVS0C clock, whose parent divides by 2 instead of 3.  Use the
+	 * MVS0 clock for the OPP table when the node provides it, so the codec
+	 * clocks scale across the whole table.
+	 */
+	ret = devm_pm_opp_set_clkname(dev,
+		of_property_match_string(dev->of_node, "clock-names", "vcodec0_core") >= 0 ?
+		"vcodec0_core" : "core");
 	if (ret)
 		return ret;
 
