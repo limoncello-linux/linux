@@ -4785,6 +4785,22 @@
 						opp-hz = /bits/ 64 <460000000>;
 						required-opps = <&rpmhpd_opp_nom>;
 					};
+
+					/* higher steps, selected through msm.dpu_core_clk_cap */
+					opp-552000000 {
+						opp-hz = /bits/ 64 <552000000>;
+						required-opps = <&rpmhpd_opp_turbo>;
+					};
+
+					opp-690000000 {
+						opp-hz = /bits/ 64 <690000000>;
+						required-opps = <&rpmhpd_opp_turbo_l1>;
+					};
+
+					opp-920000000 {
+						opp-hz = /bits/ 64 <920000000>;
+						required-opps = <&rpmhpd_opp_turbo_l1>;
+					};
 				};
 			};
 
