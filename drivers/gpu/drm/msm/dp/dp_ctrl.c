@@ -458,6 +458,7 @@ static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
 	ln_mapping |= lane_map[2] << LANE2_MAPPING_SHIFT;
 	ln_mapping |= lane_map[3] << LANE3_MAPPING_SHIFT;
 
+	drm_dbg_dp(ctrl->drm_dev, "lane mapping 0x%x\n", ln_mapping);
 	msm_dp_write_link(ctrl, REG_DP_LOGICAL2PHYSICAL_LANE_MAPPING,
 			ln_mapping);
 }
@@ -1351,6 +1352,9 @@ static int msm_dp_ctrl_update_phy_vx_px(struct msm_dp_ctrl_private *ctrl,
 	u32 max_level_reached = 0;
 	u32 voltage_swing_level = link->phy_params.v_level;
 	u32 pre_emphasis_level = link->phy_params.p_level;
+
+	if (voltage_swing_level + pre_emphasis_level > DP_TRAIN_LEVEL_MAX)
+		pre_emphasis_level = DP_TRAIN_LEVEL_MAX - voltage_swing_level;
 
 	drm_dbg_dp(ctrl->drm_dev,
 		"voltage level: %d emphasis level: %d\n",
