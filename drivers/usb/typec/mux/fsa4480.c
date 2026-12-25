@@ -93,6 +93,10 @@ static int fsa4480_set(struct fsa4480 *fsa)
 		sel = FSA4480_SEL_USB;
 	} else if (fsa->svid) {
 		switch (fsa->mode) {
+		/*
+		 * Pin assignments C/E give all four SuperSpeed lanes to DP,
+		 * but USB 2.0 on D+/D- is still in use (e.g. a monitor hub).
+		 */
 		case TYPEC_DP_STATE_C:
 		case TYPEC_DP_STATE_D:
 		case TYPEC_DP_STATE_E:
