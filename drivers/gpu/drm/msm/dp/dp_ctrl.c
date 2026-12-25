@@ -2692,6 +2692,11 @@ static int msm_dp_ctrl_link_retrain(struct msm_dp_ctrl_private *ctrl,
 	return msm_dp_ctrl_setup_main_link(ctrl, panel, &training_step);
 }
 
+/* must match phy_qcom_qmp_combo.dp_hbr3_pixdiv4 */
+static unsigned int dp_hbr3_pixdiv = 6;
+module_param(dp_hbr3_pixdiv, uint, 0644);
+MODULE_PARM_DESC(dp_hbr3_pixdiv, "HBR3 PHY pixel source divider, 6 (default) or 4");
+
 static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
 			       u32 rate, u32 stream_rate_khz,
 			       bool is_ycbcr_420)
@@ -2705,7 +2710,7 @@ static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
 
 	switch (rate) {
 	case link_rate_hbr3:
-		pixel_div = 6;
+		pixel_div = dp_hbr3_pixdiv == 4 ? 4 : 6;
 		break;
 	case link_rate_hbr2:
 		pixel_div = 4;
@@ -2752,8 +2757,9 @@ static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
 	if (link_rate_hbr2 == rate)
 		nvid *= 2;
 
+	/* Mvid/Nvid = pixel / 810 MHz = (M/N) * (8100 / pixel_div) / 810 */
 	if (link_rate_hbr3 == rate)
-		nvid *= 3;
+		nvid *= pixel_div / 2;
 
 	drm_dbg_dp(ctrl->drm_dev, "mvid=0x%x, nvid=0x%x\n", mvid, nvid);
 	msm_dp_write_link(ctrl, REG_DP_SOFTWARE_MVID, mvid);
