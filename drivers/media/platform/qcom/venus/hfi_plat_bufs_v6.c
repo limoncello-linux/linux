@@ -2,6 +2,7 @@
 /*
  * Copyright (c) 2020, The Linux Foundation. All rights reserved.
  */
+#include <linux/moduleparam.h>
 #include <linux/kernel.h>
 #include <linux/sizes.h>
 #include <linux/videodev2.h>
@@ -1153,6 +1154,15 @@ calculate_dec_input_frame_size(u32 width, u32 height, u32 codec,
 	return ALIGN(frame_size, SZ_4K);
 }
 
+/*
+ * In split mode, size the DPB by the firmware-reported count instead of the
+ * driver minimum (18 for H.264/HEVC). Read when buffers are sized, so a change
+ * applies to sessions started afterwards.
+ */
+static bool fw_dpb_count = true;
+module_param(fw_dpb_count, bool, 0644);
+MODULE_PARM_DESC(fw_dpb_count, "split mode: use firmware DPB count (default: true)");
+
 static int output_buffer_count(u32 session_type, u32 codec)
 {
 	u32 output_min_count;
@@ -1214,8 +1224,17 @@ static int bufreq_dec(struct hfi_plat_buffers_params *params, u32 buftype,
 	}
 
 	out_min_count = output_buffer_count(VIDC_SESSION_TYPE_DEC, codec);
-	/* Max of driver and FW count */
-	out_min_count = max(out_min_count, hfi_bufreq_get_count_min(bufreq, version));
+	/*
+	 * In split mode the DPB is private to the firmware, so trust the
+	 * count it reports (from the sequence change event). Otherwise use
+	 * the max of driver and FW count.
+	 */
+	if (fw_dpb_count && is_secondary_output &&
+	    hfi_bufreq_get_count_min(bufreq, version))
+		out_min_count = hfi_bufreq_get_count_min(bufreq, version);
+	else
+		out_min_count = max(out_min_count,
+				    hfi_bufreq_get_count_min(bufreq, version));
 
 	bufreq->type = buftype;
 	bufreq->region_size = 0;
@@ -1244,7 +1263,16 @@ static int bufreq_dec(struct hfi_plat_buffers_params *params, u32 buftype,
 	} else if (buftype == HFI_BUFFER_INTERNAL_SCRATCH(version)) {
 		bufreq->size = dec_ops->scratch(width, height, is_interlaced);
 	} else if (buftype == HFI_BUFFER_INTERNAL_SCRATCH_1(version)) {
-		bufreq->size = dec_ops->scratch1(width, height, VB2_MAX_FRAME,
+		/*
+		 * Co-located MV storage is needed per DPB buffer. In split
+		 * mode the driver allocates exactly out_min_count DPB buffers,
+		 * so size for that instead of VB2_MAX_FRAME. Otherwise the DPB
+		 * is the capture queue, which may hold up to VB2_MAX_FRAME.
+		 */
+		u32 dpb_count = is_secondary_output ? out_min_count :
+						      VB2_MAX_FRAME;
+
+		bufreq->size = dec_ops->scratch1(width, height, dpb_count,
 						 is_secondary_output,
 						 num_vpp_pipes);
 	} else if (buftype == HFI_BUFFER_INTERNAL_PERSIST_1) {
