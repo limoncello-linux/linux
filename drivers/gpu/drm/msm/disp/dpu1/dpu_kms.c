@@ -55,6 +55,17 @@
 bool dpu_use_virtual_planes = true;
 module_param(dpu_use_virtual_planes, bool, 0);
 
+/*
+ * Highest DPU core clock used at probe and as perf.max_core_clk_rate.
+ * The default is 460 MHz on SM8250, even when the
+ * OPP table lists higher steps. 0 = no cap.
+ * The limit can also be raised at runtime through debugfs
+ * .../core_perf/max_core_clk_rate.
+ */
+static unsigned long dpu_core_clk_cap = 460000000;
+module_param(dpu_core_clk_cap, ulong, 0444);
+MODULE_PARM_DESC(dpu_core_clk_cap, "max DPU core clock in Hz (0 = OPP table max)");
+
 static int dpu_kms_hw_init(struct msm_kms *kms);
 static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms);
 
@@ -1232,6 +1243,8 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		DPU_DEBUG("max core clk rate not determined, using default\n");
 		max_core_clk_rate = DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE;
 	}
+	if (dpu_core_clk_cap && max_core_clk_rate > dpu_core_clk_cap)
+		max_core_clk_rate = dpu_core_clk_cap;
 
 	rc = dpu_core_perf_init(&dpu_kms->perf, dpu_kms->catalog->perf, max_core_clk_rate);
 	if (rc) {
@@ -1301,6 +1314,8 @@ static int dpu_kms_init(struct drm_device *ddev)
 	int ret = 0;
 	unsigned long max_freq = ULONG_MAX;
 
+	if (dpu_core_clk_cap)
+		max_freq = dpu_core_clk_cap;
 	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
 	if (!IS_ERR(opp))
 		dev_pm_opp_put(opp);

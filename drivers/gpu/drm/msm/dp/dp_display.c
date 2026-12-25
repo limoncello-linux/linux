@@ -32,6 +32,60 @@ static bool psr_enabled = false;
 module_param(psr_enabled, bool, 0);
 MODULE_PARM_DESC(psr_enabled, "enable PSR for eDP and DP displays");
 
+/*
+ * Comma separated list of extra refresh rates (Hz) to offer for the sink's
+ * largest mode. Each one keeps the blanking of the fastest EDID timing at
+ * that size and only lowers the pixel clock, which a VRR monitor accepts
+ * inside its range. Empty = off. Takes effect on the next probe.
+ */
+/* DP controller pixel clock limit (after the wide bus halving), kHz. */
+static unsigned int dp_max_pixel_clk_khz = DP_MAX_PIXEL_CLK_KHZ;
+module_param(dp_max_pixel_clk_khz, uint, 0644);
+MODULE_PARM_DESC(dp_max_pixel_clk_khz, "DP pixel clock limit in kHz after wide bus halving (default 675000)");
+
+static char *dp_extra_refresh = "";
+module_param(dp_extra_refresh, charp, 0644);
+MODULE_PARM_DESC(dp_extra_refresh, "extra refresh rates for the largest DP mode, e.g. 100,120");
+
+static void msm_dp_add_extra_refresh_modes(struct drm_connector *connector)
+{
+	struct drm_display_mode *m, *best = NULL;
+	char buf[64], *p, *tok;
+	int count = 0;
+
+	if (!dp_extra_refresh || !*dp_extra_refresh)
+		return;
+
+	list_for_each_entry(m, &connector->probed_modes, head) {
+		if (!best || m->hdisplay * m->vdisplay > best->hdisplay * best->vdisplay ||
+		    (m->hdisplay == best->hdisplay && m->vdisplay == best->vdisplay &&
+		     drm_mode_vrefresh(m) > drm_mode_vrefresh(best)))
+			best = m;
+	}
+	if (!best)
+		return;
+
+	strscpy(buf, dp_extra_refresh, sizeof(buf));
+	p = buf;
+	while ((tok = strsep(&p, ",")) && count < 8) {
+		struct drm_display_mode *nm;
+		unsigned int hz;
+
+		if (kstrtouint(tok, 10, &hz) || hz < 24 || hz >= drm_mode_vrefresh(best))
+			continue;
+		nm = drm_mode_duplicate(connector->dev, best);
+		if (!nm)
+			break;
+		nm->clock = DIV_ROUND_CLOSEST_ULL((u64)nm->htotal * nm->vtotal * hz, 1000);
+		nm->type = DRM_MODE_TYPE_DRIVER;
+		drm_mode_set_name(nm);
+		drm_mode_probed_add(connector, nm);
+		count++;
+		drm_dbg_dp(connector->dev, "extra mode %ux%u@%u clock %d\n",
+			   nm->hdisplay, nm->vdisplay, hz, nm->clock);
+	}
+}
+
 #define HPD_STRING_SIZE 30
 
 enum {
@@ -787,7 +841,7 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
 	if (is_yuv_420 || msm_dp_display->wide_bus_supported)
 		mode_pclk_khz /= 2;
 
-	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
+	if (mode_pclk_khz > dp_max_pixel_clk_khz)
 		return MODE_CLOCK_HIGH;
 
 	mode_bpp = dp->connector->display_info.bpc * num_components;
@@ -822,6 +876,8 @@ int msm_dp_display_get_modes(struct msm_dp *dp)
 	connector = msm_dp_display->panel->connector;
 
 	count = drm_edid_connector_add_modes(connector);
+	if (count && !dp->is_edp)
+		msm_dp_add_extra_refresh_modes(connector);
 	if (count || dp->is_edp)
 		return count;
 

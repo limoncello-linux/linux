@@ -1596,6 +1596,10 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	return 0;
 }
 
+static unsigned int dpu_mode_clk_margin;
+module_param(dpu_mode_clk_margin, uint, 0644);
+MODULE_PARM_DESC(dpu_mode_clk_margin, "percent over max_core_clk_rate allowed when validating modes (default 0)");
+
 static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
 						const struct drm_display_mode *mode)
 {
@@ -1619,7 +1623,8 @@ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
 	 * The given mode, adjusted for the perf clock factor, should not exceed
 	 * the max core clock rate
 	 */
-	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk * 1000)
+	if (div_u64(dpu_kms->perf.max_core_clk_rate * (100 + dpu_mode_clk_margin), 100) <
+	    adjusted_mode_clk * 1000)
 		return MODE_CLOCK_HIGH;
 
 	/*
