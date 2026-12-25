@@ -11,6 +11,7 @@
 #include "dpu_trace.h"
 
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
 
 #include <drm/drm_managed.h>
 
@@ -99,6 +100,11 @@
 #define INTF_CFG2_DATA_HCTL_EN	BIT(4)
 #define INTF_CFG2_DCE_DATA_COMPRESS     BIT(12)
 
+
+/* INTF data window for DSC over DP, read at modeset */
+static unsigned int dpu_dp_dsc_hctl = 4;
+module_param(dpu_dp_dsc_hctl, uint, 0644);
+MODULE_PARM_DESC(dpu_dp_dsc_hctl, "DP+DSC INTF data hctl: 0 extra=0, 1 bytes/6, 2 bytes/6 without DATA_HCTL_EN, 3 full width, 4 compressed clocks per line (default)");
 
 static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 		const struct dpu_hw_intf_timing_params *p,
@@ -221,6 +227,31 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 		display_hctl = active_hctl;
 
 		intf_cfg |= INTF_CFG_ACTIVE_H_EN | INTF_CFG_ACTIVE_V_EN;
+
+		if (p->compression_en) {
+			u32 w;
+
+			switch (dpu_dp_dsc_hctl) {
+			case 0:	/* extra_dto_cycles = 0 */
+				active_data_hctl = (hsync_start_x << 16) | hsync_start_x;
+				display_data_hctl = active_data_hctl;
+				break;
+			case 4:	/* compressed clocks per line */
+				w = DIV_ROUND_UP(p->dce_bytes_per_line, 6) - 1;
+				active_data_hctl = ((hsync_start_x + w) << 16) | hsync_start_x;
+				display_data_hctl = active_data_hctl;
+				break;
+			case 1:	/* compressed bytes window, wide bus */
+			case 2:
+				w = DIV_ROUND_UP(p->dce_bytes_per_line, 6);
+				display_data_hctl = ((hsync_start_x + w - 1) << 16) | hsync_start_x;
+				break;
+			default: /* uncompressed window */
+				display_data_hctl = ((hsync_start_x + p->width - 1) << 16) |
+						    hsync_start_x;
+				break;
+			}
+		}
 	}
 
 	den_polarity = 0;
@@ -263,7 +294,8 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 		 * video timing. It is recommended to enable it for all cases, except
 		 * if compression is enabled in 1 pixel per clock mode
 		 */
-		if (!(p->compression_en && !p->wide_bus_en))
+		if (!(p->compression_en && !p->wide_bus_en) &&
+		    !(dp_intf && p->compression_en && dpu_dp_dsc_hctl == 2))
 			intf_cfg2 |= INTF_CFG2_DATA_HCTL_EN;
 
 		DPU_REG_WRITE(c, INTF_CONFIG2, intf_cfg2);

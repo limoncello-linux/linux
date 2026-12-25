@@ -43,6 +43,19 @@ static unsigned int dp_max_pixel_clk_khz = DP_MAX_PIXEL_CLK_KHZ;
 module_param(dp_max_pixel_clk_khz, uint, 0644);
 MODULE_PARM_DESC(dp_max_pixel_clk_khz, "DP pixel clock limit in kHz after wide bus halving (default 675000)");
 
+/*
+ * DSC over DP. 0 = off, 1 = only for modes that do not fit the link at
+ * 8 bpc, 2 = every mode the sink and the DPU can compress. Takes effect on
+ * the next modeset.
+ */
+static unsigned int dp_dsc;
+module_param(dp_dsc, uint, 0644);
+MODULE_PARM_DESC(dp_dsc, "DSC over DP: 0 off, 1 when 8bpc does not fit, 2 always");
+
+static unsigned int dp_dsc_bpp = 12;
+module_param(dp_dsc_bpp, uint, 0644);
+MODULE_PARM_DESC(dp_dsc_bpp, "DSC target bits per pixel (12 or 8, 8bpc source)");
+
 static char *dp_extra_refresh = "";
 module_param(dp_extra_refresh, charp, 0644);
 MODULE_PARM_DESC(dp_extra_refresh, "extra refresh rates for the largest DP mode, e.g. 100,120");
@@ -655,6 +668,39 @@ error:
 	return rc;
 }
 
+static bool msm_dp_display_dsc_for_mode(struct msm_dp_display_private *dp,
+					const struct drm_display_mode *mode,
+					struct drm_dsc_config *dsc, u32 *slices)
+{
+	struct msm_dp_panel *panel = dp->panel;
+	u64 link_kbps = (u64)panel->link_info.num_lanes * panel->link_info.rate * 8;
+
+	if (!dp_dsc || dp->msm_dp_display.is_edp || !dp->wide_bus_supported)
+		return false;
+	if (dp_dsc_bpp != 8 && dp_dsc_bpp != 12)
+		return false;
+	if (!panel->connector ||
+	    drm_mode_is_420_only(&panel->connector->display_info, mode))
+		return false;
+	if (dp_dsc == 1 && (u64)mode->clock * 24 <= link_kbps)
+		return false;
+
+	return msm_dp_panel_dsc_compute(panel, mode, dsc, slices, dp_dsc_bpp);
+}
+
+bool msm_dp_get_dsc_config(struct msm_dp *msm_dp_display,
+			   const struct drm_display_mode *mode,
+			   struct drm_dsc_config *dsc)
+{
+	struct msm_dp_display_private *dp;
+	u32 slices;
+
+	if (!msm_dp_display || !mode)
+		return false;
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	return msm_dp_display_dsc_for_mode(dp, mode, dsc, &slices);
+}
+
 static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 				   const struct drm_display_mode *adjusted_mode,
 				   struct msm_dp_panel *msm_dp_panel)
@@ -670,6 +716,12 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 		bpp = msm_dp_panel->connector->display_info.bpc * 3;
 
 	msm_dp_panel_init_panel_info(msm_dp_panel, adjusted_mode, bpp ? bpp : 24);
+
+	msm_dp_panel->dsc_active = msm_dp_display_dsc_for_mode(dp, adjusted_mode,
+							       &msm_dp_panel->dsc,
+							       &msm_dp_panel->dsc_slices);
+	if (msm_dp_panel->dsc_active)
+		msm_dp_panel->msm_dp_mode.bpp = 24;
 
 	/* populate wide_bus_support to different layers */
 	dp->ctrl->wide_bus_en =
@@ -1427,6 +1479,13 @@ void __exit msm_dp_unregister(void)
 bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
 			       const struct drm_display_mode *mode)
 {
+	struct msm_dp_display_private *dp =
+		container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	/* PPS SDP is latched by the peripheral flush too */
+	if (dp->panel && dp->panel->dsc_active)
+		return true;
+
 	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
 }
 

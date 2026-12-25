@@ -4,6 +4,7 @@
  */
 
 #include "dp_panel.h"
+#include <drm/display/drm_dsc_helper.h>
 #include "dp_reg.h"
 #include "dp_utils.h"
 
@@ -13,6 +14,7 @@
 #include <drm/drm_print.h>
 
 #include <linux/io.h>
+#include <linux/moduleparam.h>
 #include <linux/types.h>
 #include <asm/byteorder.h>
 
@@ -269,9 +271,133 @@ int msm_dp_panel_read_link_caps(struct msm_dp_panel *msm_dp_panel,
 		}
 	}
 
+	memset(msm_dp_panel->dsc_dpcd, 0, sizeof(msm_dp_panel->dsc_dpcd));
+	msm_dp_panel->fec_cap = 0;
+	if (msm_dp_panel->dpcd[DP_DPCD_REV] >= DP_DPCD_REV_14 ||
+	    drm_dp_dpcd_readb(panel->aux, DP_DSC_SUPPORT, &msm_dp_panel->dsc_dpcd[0]) == 1) {
+		if (drm_dp_dpcd_read(panel->aux, DP_DSC_SUPPORT, msm_dp_panel->dsc_dpcd,
+				     DP_DSC_RECEIVER_CAP_SIZE) != DP_DSC_RECEIVER_CAP_SIZE)
+			memset(msm_dp_panel->dsc_dpcd, 0, sizeof(msm_dp_panel->dsc_dpcd));
+		if (drm_dp_dpcd_readb(panel->aux, DP_FEC_CAPABILITY, &msm_dp_panel->fec_cap) != 1)
+			msm_dp_panel->fec_cap = 0;
+	}
+	drm_dbg_dp(panel->drm_dev, "sink dsc_dpcd[0..1]=%02x %02x fec_cap=%02x\n",
+		   msm_dp_panel->dsc_dpcd[0], msm_dp_panel->dsc_dpcd[1], msm_dp_panel->fec_cap);
+
 	rc = drm_dp_read_downstream_info(panel->aux, msm_dp_panel->dpcd,
 					 msm_dp_panel->downstream_ports);
 	return rc;
+}
+
+/* minimum DSC slices per line (0 = pick automatically) */
+static unsigned int msm_dp_dsc_min_slices;
+module_param_named(dp_dsc_min_slices, msm_dp_dsc_min_slices, uint, 0644);
+MODULE_PARM_DESC(dp_dsc_min_slices, "minimum DSC slices per line, 0 = auto");
+
+/* use the smallest slice count whatever the sink per-slice throughput */
+static bool msm_dp_dsc_ignore_tput;
+module_param_named(dp_dsc_ignore_tput, msm_dp_dsc_ignore_tput, bool, 0644);
+MODULE_PARM_DESC(dp_dsc_ignore_tput, "use the smallest DSC slice count regardless of the sink per-slice throughput");
+
+/* DPCD 0x6B bits 3:0, peak DSC throughput per slice in MP/s */
+static const u16 dsc_peak_tput_mode0[] = {
+	0, 340, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 1000,
+};
+
+static bool msm_dp_panel_dsc_slices_ok(const u8 *dsc_dpcd, u32 n)
+{
+	u8 c1 = dsc_dpcd[DP_DSC_SLICE_CAP_1 - DP_DSC_SUPPORT];
+
+	switch (n) {
+	case 1: return c1 & DP_DSC_1_PER_DP_DSC_SINK;
+	case 2: return c1 & DP_DSC_2_PER_DP_DSC_SINK;
+	case 4: return c1 & DP_DSC_4_PER_DP_DSC_SINK;
+	case 6: return c1 & DP_DSC_6_PER_DP_DSC_SINK;
+	case 8: return c1 & DP_DSC_8_PER_DP_DSC_SINK;
+	default: return false;
+	}
+}
+
+/*
+ * Build a DSC 1.1 config for @mode: 8 bpc RGB in, @tgt_bpp out, slice count
+ * picked from the sink throughput / width limits. Two DPU DSC encoders are
+ * used (DSC merge), so the slice count must be even.
+ */
+bool msm_dp_panel_dsc_compute(struct msm_dp_panel *msm_dp_panel,
+			      const struct drm_display_mode *mode,
+			      struct drm_dsc_config *dsc, u32 *slices, u32 tgt_bpp)
+{
+	struct msm_dp_panel_private *panel =
+		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	const u8 *d = msm_dp_panel->dsc_dpcd;
+	static const u32 try_slices[] = { 2, 4 };
+	u32 ppr = mode->clock / 1000, tput, max_sw, n = 0;
+	unsigned int i;
+	int ret;
+
+	if (!(d[0] & DP_DSC_DECOMPRESSION_IS_SUPPORTED) ||
+	    !(msm_dp_panel->fec_cap & DP_FEC_CAPABLE))
+		return false;
+
+	tput = dsc_peak_tput_mode0[min_t(u32, d[DP_DSC_PEAK_THROUGHPUT - DP_DSC_SUPPORT] & 0xf, 14)];
+	max_sw = d[DP_DSC_MAX_SLICE_WIDTH - DP_DSC_SUPPORT] * DP_DSC_SLICE_WIDTH_MULTIPLIER;
+	if (!tput || !max_sw)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(try_slices); i++) {
+		u32 s = try_slices[i];
+
+		if (msm_dp_dsc_min_slices && s < msm_dp_dsc_min_slices)
+			continue;
+		if (mode->hdisplay % s || mode->hdisplay / s > max_sw ||
+		    (!msm_dp_dsc_ignore_tput && ppr / s > tput) ||
+		    !msm_dp_panel_dsc_slices_ok(d, s))
+			continue;
+		n = s;
+		break;
+	}
+	if (!n)
+		return false;
+
+	memset(dsc, 0, sizeof(*dsc));
+	dsc->dsc_version_major = 1;
+	dsc->dsc_version_minor = 1;
+	dsc->pic_width = mode->hdisplay;
+	dsc->pic_height = mode->vdisplay;
+	dsc->slice_width = mode->hdisplay / n;
+	dsc->slice_count = n;
+	if (dsc->pic_height % 108 == 0)
+		dsc->slice_height = 108;
+	else if (dsc->pic_height % 16 == 0)
+		dsc->slice_height = 16;
+	else if (dsc->pic_height % 12 == 0)
+		dsc->slice_height = 12;
+	else
+		dsc->slice_height = 15;
+	dsc->bits_per_component = 8;
+	dsc->bits_per_pixel = tgt_bpp << 4;
+	dsc->block_pred_enable = !!(d[DP_DSC_BLK_PREDICTION_SUPPORT - DP_DSC_SUPPORT] &
+				   DP_DSC_BLK_PREDICTION_IS_SUPPORTED);
+	dsc->simple_422 = 0;
+	dsc->convert_rgb = 1;
+	dsc->vbr_enable = 0;
+
+	drm_dsc_set_const_params(dsc);
+	drm_dsc_set_rc_buf_thresh(dsc);
+	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
+	if (ret)
+		return false;
+	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
+	dsc->line_buf_depth = dsc->bits_per_component + 1;
+	ret = drm_dsc_compute_rc_parameters(dsc);
+	if (ret)
+		return false;
+
+	*slices = n;
+	drm_dbg_dp(panel->drm_dev, "dsc: %dx%d slices=%u sw=%u sh=%u bpp=%u chunk=%u\n",
+		   dsc->pic_width, dsc->pic_height, n, dsc->slice_width,
+		   dsc->slice_height, tgt_bpp, dsc->slice_chunk_size);
+	return true;
 }
 
 u32 msm_dp_panel_get_mode_bpp(struct msm_dp_panel *msm_dp_panel,
@@ -440,6 +566,30 @@ void msm_dp_panel_clear_dsc_dto(struct msm_dp_panel *msm_dp_panel)
 		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
 
 	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, 0x0);
+}
+
+void msm_dp_panel_config_dsc_dto(struct msm_dp_panel *msm_dp_panel, u32 count, u32 n, u32 d)
+{
+	struct msm_dp_panel_private *panel =
+		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	u32 reg;
+
+	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO_COUNT, count);
+	reg = BIT(0) | BIT(3) | (n << 8) | (d << 16);
+	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, reg);
+}
+
+void msm_dp_panel_dsc_dto_ack(struct msm_dp_panel *msm_dp_panel, bool not_ack)
+{
+	struct msm_dp_panel_private *panel =
+		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	u32 reg = msm_dp_read_p0(panel, MMSS_DP_DSC_DTO);
+
+	if (not_ack)
+		reg &= ~BIT(1);
+	else
+		reg = BIT(1);
+	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, reg);
 }
 
 static void msm_dp_panel_send_vsc_sdp(struct msm_dp_panel_private *panel, struct dp_sdp *vsc_sdp)

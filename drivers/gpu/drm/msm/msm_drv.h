@@ -348,6 +348,7 @@ static inline const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 #endif
 
 struct msm_dp;
+struct drm_dsc_config;
 #ifdef CONFIG_DRM_MSM_DP
 int __init msm_dp_register(void);
 void __exit msm_dp_unregister(void);
@@ -357,6 +358,9 @@ void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp_displa
 bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 			       const struct drm_display_mode *mode);
 bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
+bool msm_dp_get_dsc_config(struct msm_dp *dp_display,
+			   const struct drm_display_mode *mode,
+			   struct drm_dsc_config *dsc);
 
 #else
 static inline int __init msm_dp_register(void)
@@ -385,6 +389,13 @@ static inline bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 }
 
 static inline bool msm_dp_wide_bus_available(const struct msm_dp *dp_display)
+{
+	return false;
+}
+
+static inline bool msm_dp_get_dsc_config(struct msm_dp *dp_display,
+					 const struct drm_display_mode *mode,
+					 struct drm_dsc_config *dsc)
 {
 	return false;
 }

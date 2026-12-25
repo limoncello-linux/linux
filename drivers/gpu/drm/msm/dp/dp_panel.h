@@ -8,6 +8,7 @@
 
 #include <drm/drm_modes.h>
 #include <drm/msm_drm.h>
+#include <drm/display/drm_dsc.h>
 
 #include "dp_aux.h"
 #include "dp_link.h"
@@ -41,6 +42,16 @@ struct msm_dp_panel {
 	u32 hw_revision;
 
 	u32 max_bw_code;
+
+	/* DSC/FEC sink caps and the DSC config of the current mode */
+	u8 dsc_dpcd[DP_DSC_RECEIVER_CAP_SIZE];
+	u8 fec_cap;
+	bool dsc_active;
+	struct drm_dsc_config dsc;
+	u32 dsc_slices;		/* slices per line */
+	u32 dsc_dto_count;	/* pclk per line for DSC DTO */
+	u32 dsc_eol_byte_num;
+	u32 dsc_bytes_per_slice;
 };
 
 int msm_dp_panel_init_panel_info(struct msm_dp_panel *msm_dp_panel,
@@ -57,6 +68,11 @@ void msm_dp_panel_handle_sink_request(struct msm_dp_panel *msm_dp_panel,
 void msm_dp_panel_tpg_config(struct msm_dp_panel *msm_dp_panel, bool enable);
 
 void msm_dp_panel_clear_dsc_dto(struct msm_dp_panel *msm_dp_panel);
+void msm_dp_panel_config_dsc_dto(struct msm_dp_panel *msm_dp_panel, u32 count, u32 n, u32 d);
+void msm_dp_panel_dsc_dto_ack(struct msm_dp_panel *msm_dp_panel, bool not_ack);
+bool msm_dp_panel_dsc_compute(struct msm_dp_panel *msm_dp_panel,
+			      const struct drm_display_mode *mode,
+			      struct drm_dsc_config *dsc, u32 *slices, u32 tgt_bpp);
 
 void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sdp *vsc_sdp);
 void msm_dp_panel_disable_vsc_sdp(struct msm_dp_panel *msm_dp_panel);

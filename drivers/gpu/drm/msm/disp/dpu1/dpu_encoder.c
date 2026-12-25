@@ -215,6 +215,8 @@ struct dpu_encoder_virt {
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
+	/* storage for the DSC config of a DP output, see atomic_enable */
+	struct drm_dsc_config dp_dsc;
 };
 
 #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
@@ -650,6 +652,10 @@ struct drm_dsc_config *dpu_encoder_get_dsc_config(struct drm_encoder *drm_enc)
 	if (dpu_enc->disp_info.intf_type == INTF_DSI)
 		return msm_dsi_get_dsc_config(priv->kms->dsi[index]);
 
+	/* DP: depends on the mode, filled in by atomic_enable */
+	if (dpu_enc->disp_info.intf_type == INTF_DP)
+		return dpu_enc->dsc;
+
 	return NULL;
 }
 
@@ -673,7 +679,14 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 		if (dpu_enc->phys_encs[i])
 			topology->num_intf++;
 
-	dsc = dpu_encoder_get_dsc_config(drm_enc);
+	if (disp_info->intf_type == INTF_DP) {
+		struct drm_dsc_config tmp;
+
+		dsc = msm_dp_get_dsc_config(priv->kms->dp[disp_info->h_tile_instance[0]],
+					    adj_mode, &tmp) ? &dpu_enc->dp_dsc : NULL;
+	} else {
+		dsc = dpu_encoder_get_dsc_config(drm_enc);
+	}
 
 	/* We only support 2 DSC mode (with 2 LM and 1 INTF) */
 	if (dsc) {
@@ -1341,7 +1354,20 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 	struct drm_display_mode *cur_mode = NULL;
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
-	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+	if (dpu_enc->disp_info.intf_type == INTF_DP) {
+		struct msm_drm_private *priv = drm_enc->dev->dev_private;
+		struct drm_crtc *crtc = drm_atomic_get_new_crtc_for_encoder(state, drm_enc);
+		struct drm_crtc_state *cstate = crtc ?
+			drm_atomic_get_new_crtc_state(state, crtc) : NULL;
+
+		dpu_enc->dsc = NULL;
+		if (cstate && dpu_enc->dsc_mask &&
+		    msm_dp_get_dsc_config(priv->kms->dp[dpu_enc->disp_info.h_tile_instance[0]],
+					  &cstate->adjusted_mode, &dpu_enc->dp_dsc))
+			dpu_enc->dsc = &dpu_enc->dp_dsc;
+	} else {
+		dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+	}
 
 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
 

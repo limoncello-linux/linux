@@ -10,6 +10,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
 #include <linux/phy/phy.h>
 #include <linux/phy/phy-dp.h>
 #include <linux/pm_opp.h>
@@ -20,6 +21,7 @@
 #include <drm/drm_device.h>
 #include <drm/drm_fixed.h>
 #include <drm/drm_print.h>
+#include <drm/display/drm_dsc_helper.h>
 
 #include "dp_reg.h"
 #include "dp_ctrl.h"
@@ -404,8 +406,11 @@ static void msm_dp_ctrl_config_ctrl_streams(struct msm_dp_ctrl_private *ctrl,
 	if (msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420)
 		config |= DP_CONFIGURATION_CTRL_RGB_YUV; /* YUV420 */
 
-	tbd = msm_dp_link_get_test_bits_depth(ctrl->link,
-					      msm_dp_panel->msm_dp_mode.bpp);
+	if (msm_dp_panel->dsc_active)
+		tbd = DP_TEST_BIT_DEPTH_8 >> DP_TEST_BIT_DEPTH_SHIFT;
+	else
+		tbd = msm_dp_link_get_test_bits_depth(ctrl->link,
+						      msm_dp_panel->msm_dp_mode.bpp);
 
 	config |= tbd << DP_CONFIGURATION_CTRL_BPC_SHIFT;
 
@@ -1277,11 +1282,17 @@ static void msm_dp_ctrl_calc_tu_parameters(struct msm_dp_ctrl_private *ctrl,
 	in.nlanes = ctrl->link->link_params.num_lanes;
 	in.bpp = panel->msm_dp_mode.bpp;
 	in.pixel_enc = panel->msm_dp_mode.out_fmt_is_yuv_420 ? 420 : 444;
-	in.dsc_en = 0;
+	in.dsc_en = panel->dsc_active;
 	in.async_en = 0;
-	in.fec_en = 0;
+	in.fec_en = panel->dsc_active;
 	in.num_of_dsc_slices = 0;
 	in.compress_ratio = 100;
+	if (in.dsc_en) {
+		/* one slice */
+		in.num_of_dsc_slices = 1;
+		in.compress_ratio = mult_frac(100, panel->msm_dp_mode.bpp,
+					      drm_dsc_get_bpp_int(&panel->dsc));
+	}
 
 	_dp_ctrl_calc_tu(ctrl, &in, tu_table);
 }
@@ -1712,6 +1723,171 @@ end:
 	return ret;
 }
 
+/* 0 = FEC/DSC enable after the video starts, 1 = before */
+static unsigned int dp_dsc_order;
+module_param(dp_dsc_order, uint, 0644);
+MODULE_PARM_DESC(dp_dsc_order, "DSC enable order: 0 after video starts, 1 before");
+
+#define DP_MAINLINK_FEC_BITS	(BIT(12) | BIT(22) | BIT(23) | BIT(24) | BIT(25))
+
+static void msm_dp_ctrl_host_fec(struct msm_dp_ctrl_private *ctrl, bool enable)
+{
+	u32 reg = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+
+	if (enable)
+		reg |= DP_MAINLINK_FEC_BITS;
+	else
+		reg &= ~BIT(12);
+	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, reg);
+	wmb();
+}
+
+static void msm_dp_ctrl_host_fec_start(struct msm_dp_ctrl_private *ctrl)
+{
+	u8 sts = 0;
+	int i;
+
+	for (i = 0; i < 10; i++) {
+		msm_dp_ctrl_host_fec(ctrl, true);
+		usleep_range(900, 1000);
+		drm_dp_dpcd_readb(ctrl->aux, DP_FEC_STATUS, &sts);
+		if (sts & DP_FEC_DECODE_EN_DETECTED)
+			break;
+	}
+	if (!(sts & DP_FEC_DECODE_EN_DETECTED))
+		DRM_ERROR("dp dsc: sink did not detect FEC (status 0x%02x)\n", sts);
+	else
+		drm_dbg_dp(ctrl->drm_dev, "FEC on after %d tries\n", i + 1);
+}
+
+/* PPS SDP parity */
+static u8 msm_dp_ecc_g0(u8 data)
+{
+	u8 c[4], g[4], r = 0;
+	int i;
+
+	for (i = 0; i < 4; i++)
+		c[i] = (data >> i) & 1;
+	g[0] = c[3];
+	g[1] = c[0] ^ c[3];
+	g[2] = c[1];
+	g[3] = c[2];
+	for (i = 0; i < 4; i++)
+		r |= (g[i] & 1) << i;
+	return r;
+}
+
+static u8 msm_dp_ecc_g1(u8 data)
+{
+	u8 c[4], g[4], r = 0;
+	int i;
+
+	for (i = 0; i < 4; i++)
+		c[i] = (data >> i) & 1;
+	g[0] = c[0] ^ c[3];
+	g[1] = c[0] ^ c[1] ^ c[3];
+	g[2] = c[1] ^ c[2];
+	g[3] = c[2] ^ c[3];
+	for (i = 0; i < 4; i++)
+		r |= (g[i] & 1) << i;
+	return r;
+}
+
+static u8 msm_dp_header_parity(u32 data)
+{
+	u8 x0 = 0, x1 = 0, ci, nib;
+	int i, num = (data > 0xFF) ? 8 : 2;
+
+	for (i = 0; i < num; i++) {
+		nib = (data >> (i * 4)) & 0xF;
+		ci = nib ^ x1;
+		x1 = x0 ^ msm_dp_ecc_g1(ci);
+		x0 = msm_dp_ecc_g0(ci);
+	}
+	return x1 | (x0 << 4);
+}
+
+#define DP_DSC_PPS_BYTES	88	/* DSC 1.1 PPS bytes held by the controller */
+
+static void msm_dp_ctrl_dsc_write_pps(struct msm_dp_ctrl_private *ctrl,
+				      struct msm_dp_panel *panel)
+{
+	struct drm_dsc_picture_parameter_set pps;
+	u8 parity[DP_DSC_PPS_BYTES / 4 + 4] = { 0 };
+	const u8 *b = (const u8 *)&pps;
+	u32 word, flush;
+	int i, nwords = DP_DSC_PPS_BYTES / 4;
+
+	drm_dsc_pps_payload_pack(&pps, &panel->dsc);
+
+	msm_dp_write_link(ctrl, REG_DP_PPS_HB_0_3, 0x7F1000);
+	msm_dp_write_link(ctrl, REG_DP_PPS_PB_0_3, 0xA22300);
+
+	for (i = 0; i < nwords; i++) {
+		word = b[i * 4] | b[i * 4 + 1] << 8 | b[i * 4 + 2] << 16 |
+		       (u32)b[i * 4 + 3] << 24;
+		parity[i] = msm_dp_header_parity(word);
+		msm_dp_write_link(ctrl, REG_DP_PPS_PPS_0_3 + i * 4, word);
+	}
+	for (i = 0; i < nwords / 4 + 1; i++) {
+		word = parity[i * 4] | parity[i * 4 + 1] << 8 |
+		       parity[i * 4 + 2] << 16 | (u32)parity[i * 4 + 3] << 24;
+		msm_dp_write_link(ctrl, REG_DP_PPS_PB_4_7 + i * 4, word);
+	}
+
+	/* PPS flush is bit 0; continuous PPS means bit 2 stays clear */
+	flush = msm_dp_read_link(ctrl, MMSS_DP_FLUSH);
+	flush &= ~BIT(2);
+	flush |= BIT(0);
+	msm_dp_write_link(ctrl, MMSS_DP_FLUSH, flush);
+	msm_dp_write_link(ctrl, MMSS_DP_SDP_CFG3, 0x01);
+	msm_dp_write_link(ctrl, MMSS_DP_SDP_CFG3, 0x00);
+}
+
+/*
+ * DP side of DSC: compression mode, DSC DTO and the PPS SDP, for two DPU
+ * DSC encoders with wide bus.
+ */
+static void msm_dp_ctrl_dsc_setup(struct msm_dp_ctrl_private *ctrl,
+				  struct msm_dp_panel *panel)
+{
+	struct drm_dsc_config *dsc = &panel->dsc;
+	u32 src_bpp = panel->msm_dp_mode.bpp, tgt_bpp = drm_dsc_get_bpp_int(dsc);
+	u32 n = panel->dsc_slices, bytes_in_slice, total, dto_n, dto_d;
+	u32 pclk_per_line, eol, reg;
+
+	bytes_in_slice = DIV_ROUND_UP(dsc->slice_width * tgt_bpp, 8);
+	total = bytes_in_slice * n;
+	eol = (3 - total % 3) % 3;
+	pclk_per_line = DIV_ROUND_UP(total, 6) - 1;
+
+	if (tgt_bpp * 2 == src_bpp) {
+		dto_n = 1; dto_d = 2;
+	} else if (tgt_bpp * 3 == src_bpp) {
+		dto_n = 1; dto_d = 3;
+	} else {
+		DRM_ERROR("dp dsc: no DTO for %u->%u bpp\n", src_bpp, tgt_bpp);
+		dto_n = 0; dto_d = 1;
+	}
+
+	panel->dsc_dto_count = pclk_per_line;
+	panel->dsc_eol_byte_num = eol;
+	panel->dsc_bytes_per_slice = bytes_in_slice;
+
+	reg = BIT(0);
+	reg |= eol << 3;
+	reg |= (n - 1) << 5;
+	reg |= 10 << 10;		/* be_in_lane */
+	reg |= bytes_in_slice << 16;
+	msm_dp_write_link(ctrl, REG_DP_COMPRESSION_MODE_CTRL, reg);
+
+	msm_dp_panel_config_dsc_dto(panel, pclk_per_line, dto_n, dto_d);
+	msm_dp_ctrl_dsc_write_pps(ctrl, panel);
+
+	drm_dbg_dp(ctrl->drm_dev, "dsc: comp_ctrl=0x%x dto=%u/%u count=%u eol=%u\n",
+		   reg, dto_n, dto_d, pclk_per_line, eol);
+}
+
 static int msm_dp_ctrl_setup_main_link(struct msm_dp_ctrl_private *ctrl,
 			struct msm_dp_panel *panel,
 			int *training_step)
@@ -1719,6 +1895,12 @@ static int msm_dp_ctrl_setup_main_link(struct msm_dp_ctrl_private *ctrl,
 	int ret = 0;
 
 	msm_dp_ctrl_mainlink_enable(ctrl);
+
+	/* FEC has to be armed on the sink before link training */
+	msm_dp_ctrl_host_fec(ctrl, false);
+	if (panel->fec_cap & DP_FEC_CAPABLE)
+		drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_CONFIGURATION,
+				   panel->dsc_active ? DP_FEC_READY : 0);
 
 	if (ctrl->link->sink_request & DP_TEST_LINK_PHY_TEST_PATTERN)
 		return ret;
@@ -2624,9 +2806,24 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 		pixel_rate_orig,
 		panel->msm_dp_mode.out_fmt_is_yuv_420);
 
-	msm_dp_panel_clear_dsc_dto(panel);
+	if (panel->dsc_active) {
+		msm_dp_ctrl_dsc_setup(ctrl, panel);
+	} else {
+		msm_dp_panel_clear_dsc_dto(panel);
+		msm_dp_write_link(ctrl, REG_DP_COMPRESSION_MODE_CTRL, 0);
+	}
 
 	msm_dp_ctrl_setup_tr_unit(ctrl, panel);
+
+	if (panel->dsc_active)
+		msm_dp_panel_dsc_dto_ack(panel, true);
+
+	/* FEC on and sink decompression on before the stream */
+	if (panel->dsc_active && dp_dsc_order == 1) {
+		msm_dp_ctrl_host_fec_start(ctrl);
+		if (drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 1) != 1)
+			DRM_ERROR("dp dsc: failed to enable sink DSC\n");
+	}
 
 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
 
@@ -2637,6 +2834,19 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 	mainlink_ready = msm_dp_ctrl_mainlink_ready(ctrl);
 	drm_dbg_dp(ctrl->drm_dev,
 		"mainlink %s\n", mainlink_ready ? "READY" : "NOT READY");
+
+	if (panel->dsc_active) {
+		if (dp_dsc_order != 1) {
+			msm_dp_ctrl_host_fec_start(ctrl);
+			if (drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 1) != 1)
+				DRM_ERROR("dp dsc: failed to enable sink DSC\n");
+		}
+		pr_info("msm_dp: DSC on, %ux%u %u slices %u bpp\n",
+			panel->dsc.pic_width, panel->dsc.pic_height,
+			panel->dsc_slices, drm_dsc_get_bpp_int(&panel->dsc));
+	} else if (panel->dsc_dpcd[0] & DP_DSC_DECOMPRESSION_IS_SUPPORTED) {
+		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
+	}
 
 	return ret;
 }

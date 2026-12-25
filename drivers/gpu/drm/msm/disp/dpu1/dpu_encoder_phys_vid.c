@@ -127,6 +127,14 @@ static void drm_mode_to_intf_timing_params(
 	 * timing parameters by compression ratio. bits of 3 components(R/G/B)
 	 * is compressed into bits of 1 pixel.
 	 */
+	if (phys_enc->hw_intf->cap->type == INTF_DP && timing->compression_en) {
+		struct drm_dsc_config *dsc =
+		       dpu_encoder_get_dsc_config(phys_enc->parent);
+
+		/* horizontal timings stay at the wide bus halved values */
+		timing->dce_bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
+	}
+
 	if (phys_enc->hw_intf->cap->type != INTF_DP && timing->compression_en) {
 		struct drm_dsc_config *dsc =
 		       dpu_encoder_get_dsc_config(phys_enc->parent);
