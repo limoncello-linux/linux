@@ -16,6 +16,7 @@
 #include <linux/interconnect.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/phy/qcom-qmp-combo-pipe.h>
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
@@ -88,9 +89,16 @@ struct dwc3_qcom {
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
+	struct notifier_block	pipe_nb;
+	struct mutex		pipe_lock;
+	bool			pipe_dynamic;
+	bool			pipe_utmi_wanted;
+	bool			pipe_utmi_set;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 };
+
+static void dwc3_qcom_apply_pipe_clk(struct dwc3_qcom *qcom);
 
 static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
 {
@@ -491,6 +499,8 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	}
 
 	qcom->is_suspended = false;
+	if (qcom->pipe_dynamic)
+		dwc3_qcom_apply_pipe_clk(qcom);
 
 	return 0;
 }
@@ -529,6 +539,47 @@ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
 
 	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
+}
+
+static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom)
+{
+	/* Back to the PIPE clock from the PHY */
+	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+			  PIPE_UTMI_CLK_DIS);
+
+	usleep_range(100, 1000);
+
+	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+
+	usleep_range(100, 1000);
+
+	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+			  PIPE_UTMI_CLK_DIS);
+}
+
+/* Follow the PHY: UTMI is the PIPE clock only while the USB3 lanes are off */
+static void dwc3_qcom_apply_pipe_clk(struct dwc3_qcom *qcom)
+{
+	mutex_lock(&qcom->pipe_lock);
+	if (!qcom->is_suspended && qcom->pipe_utmi_wanted != qcom->pipe_utmi_set) {
+		if (qcom->pipe_utmi_wanted)
+			dwc3_qcom_select_utmi_clk(qcom);
+		else
+			dwc3_qcom_select_pipe_clk(qcom);
+		qcom->pipe_utmi_set = qcom->pipe_utmi_wanted;
+		dev_info(qcom->dev, "PIPE clock from %s\n", qcom->pipe_utmi_set ? "UTMI" : "PHY");
+	}
+	mutex_unlock(&qcom->pipe_lock);
+}
+
+static int dwc3_qcom_pipe_notifier(struct notifier_block *nb, unsigned long pipe_ok, void *data)
+{
+	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, pipe_nb);
+
+	qcom->pipe_utmi_wanted = !pipe_ok;
+	dwc3_qcom_apply_pipe_clk(qcom);
+	return NOTIFY_OK;
 }
 
 static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
@@ -790,7 +841,14 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	 */
 	ignore_pipe_clk = device_property_read_bool(dev,
 				"qcom,select-utmi-as-pipe-clk");
-	if (ignore_pipe_clk)
+	mutex_init(&qcom->pipe_lock);
+	/*
+	 * Here the PHY is a Type-C combo PHY whose PIPE clock stops when a
+	 * 4-lane DP monitor takes the USB3 lanes. UTMI is only used as the
+	 * PIPE clock while that is the case, see qmp_combo_pipe_clk_register().
+	 */
+	qcom->pipe_dynamic = ignore_pipe_clk && IS_REACHABLE(CONFIG_PHY_QCOM_QMP_COMBO);
+	if (ignore_pipe_clk && !qcom->pipe_dynamic)
 		dwc3_qcom_select_utmi_clk(qcom);
 
 	ret = dwc3_qcom_of_register_core(pdev);
@@ -823,6 +881,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 	pm_runtime_forbid(dev);
 
+	if (qcom->pipe_dynamic) {
+		qcom->pipe_nb.notifier_call = dwc3_qcom_pipe_notifier;
+		ret = qmp_combo_pipe_clk_register(&qcom->pipe_nb);
+		if (ret)
+			dev_warn(dev, "PIPE clock notifier failed: %d\n", ret);
+	}
+
 	return 0;
 
 interconnect_exit:
@@ -847,6 +912,8 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int i;
 
+	if (qcom->pipe_dynamic)
+		qmp_combo_pipe_clk_unregister(&qcom->pipe_nb);
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
 

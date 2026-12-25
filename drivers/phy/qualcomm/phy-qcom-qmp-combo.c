@@ -15,6 +15,7 @@
 #include <linux/of_address.h>
 #include <linux/of_graph.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/qcom-qmp-combo-pipe.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
@@ -4781,6 +4782,33 @@ static int qmp_combo_register_clocks(struct qmp_combo *qmp, struct device_node *
 	return devm_add_action_or_reset(qmp->dev, phy_clk_release_provider, dp_np);
 }
 
+static BLOCKING_NOTIFIER_HEAD(qmp_combo_pipe_nh);
+static bool qmp_combo_pipe_ok = true;
+
+static void qmp_combo_pipe_set(bool ok)
+{
+	if (qmp_combo_pipe_ok == ok)
+		return;
+	qmp_combo_pipe_ok = ok;
+	blocking_notifier_call_chain(&qmp_combo_pipe_nh, ok, NULL);
+}
+
+int qmp_combo_pipe_clk_register(struct notifier_block *nb)
+{
+	int ret = blocking_notifier_chain_register(&qmp_combo_pipe_nh, nb);
+
+	if (!ret)
+		nb->notifier_call(nb, qmp_combo_pipe_ok, NULL);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qmp_combo_pipe_clk_register);
+
+void qmp_combo_pipe_clk_unregister(struct notifier_block *nb)
+{
+	blocking_notifier_chain_unregister(&qmp_combo_pipe_nh, nb);
+}
+EXPORT_SYMBOL_GPL(qmp_combo_pipe_clk_unregister);
+
 static void qmp_combo_reinit_locked(struct qmp_combo *qmp)
 {
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
@@ -4879,6 +4907,10 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 
 	qmp->qmpphy_mode = new_mode;
 
+	/* The PIPE clock goes away with the USB lanes: switch the controller first */
+	if (new_mode == QMPPHY_MODE_DP_ONLY)
+		qmp_combo_pipe_set(false);
+
 	if (qmp->init_count) {
 		if (qmp->usb_init_count)
 			qmp_combo_usb_power_off(qmp->usb_phy);
@@ -4907,6 +4939,9 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 				cfg->dp_aux_init(qmp);
 		}
 	}
+
+	if (new_mode != QMPPHY_MODE_DP_ONLY)
+		qmp_combo_pipe_set(true);
 
 	return 0;
 }
