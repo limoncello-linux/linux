@@ -886,7 +886,7 @@
 
 	connector {
 		compatible = "usb-c-connector";
-		op-sink-microwatt = <10000000>;
+		op-sink-microwatt = <15000000>;
 		power-role = "dual";
 		data-role = "dual";
 		try-power-role = "sink";
