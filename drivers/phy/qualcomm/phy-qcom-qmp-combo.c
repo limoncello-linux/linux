@@ -2599,6 +2599,8 @@ struct qmp_combo {
 	unsigned int dp_init_count;
 	bool dp_powered_on;
 	bool orientation_pending;
+	bool mode_pending;
+	enum qmpphy_mode pending_mode;
 
 	struct clk_fixed_rate pipe_clk_fixed;
 	struct clk_hw dp_link_hw;
@@ -4201,6 +4203,7 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 }
 
 static void qmp_combo_reinit_locked(struct qmp_combo *qmp);
+static void qmp_combo_set_mode_locked(struct qmp_combo *qmp, enum qmpphy_mode new_mode);
 
 static int qmp_combo_dp_power_off(struct phy *phy)
 {
@@ -4217,6 +4220,13 @@ static int qmp_combo_dp_power_off(struct phy *phy)
 		qmp->orientation_pending = false;
 		dev_info(qmp->dev, "applying deferred orientation switch\n");
 		qmp_combo_reinit_locked(qmp);
+	}
+
+	/* The Type-C mux asked for another mode while the DP PHY was running */
+	if (qmp->mode_pending) {
+		qmp->mode_pending = false;
+		dev_info(qmp->dev, "applying deferred mode switch to %d\n", qmp->pending_mode);
+		qmp_combo_set_mode_locked(qmp, qmp->pending_mode);
 	}
 
 	mutex_unlock(&qmp->phy_mutex);
@@ -4827,6 +4837,53 @@ static void qmp_combo_reinit_locked(struct qmp_combo *qmp)
 		cfg->dp_aux_init(qmp);
 }
 
+static void qmp_combo_set_mode_locked(struct qmp_combo *qmp, enum qmpphy_mode new_mode)
+{
+	const struct qmp_phy_cfg *cfg = qmp->cfg;
+	bool usb_ok = true;
+
+	dev_dbg(qmp->dev, "switching from qmpphy mode %d to %d\n", qmp->qmpphy_mode, new_mode);
+
+	qmp->qmpphy_mode = new_mode;
+
+	/* The PIPE clock goes away with the USB lanes: switch the controller first */
+	if (new_mode == QMPPHY_MODE_DP_ONLY)
+		qmp_combo_pipe_set(false);
+
+	if (qmp->init_count) {
+		if (qmp->usb_init_count)
+			qmp_combo_usb_power_off(qmp->usb_phy);
+
+		if (qmp->dp_init_count)
+			writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
+
+		qmp_combo_com_exit(qmp, true);
+
+		/* Now everything's powered down, power up the right PHYs */
+		qmp_combo_com_init(qmp, true);
+
+		if (new_mode == QMPPHY_MODE_DP_ONLY) {
+			if (qmp->usb_init_count)
+				qmp->usb_init_count--;
+		}
+
+		if (new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_USB3_ONLY) {
+			usb_ok = !qmp_combo_usb_power_on(qmp->usb_phy);
+			if (!qmp->usb_init_count)
+				qmp->usb_init_count++;
+		}
+
+		if (new_mode == QMPPHY_MODE_DP_ONLY || new_mode == QMPPHY_MODE_USB3DP) {
+			if (qmp->dp_init_count)
+				cfg->dp_aux_init(qmp);
+		}
+	}
+
+	/* The USB3 lanes are only usable if the PHY really came up in a USB mode */
+	if (new_mode != QMPPHY_MODE_DP_ONLY && usb_ok)
+		qmp_combo_pipe_set(true);
+}
+
 #if IS_ENABLED(CONFIG_TYPEC)
 static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 				      enum typec_orientation orientation)
@@ -4859,7 +4916,6 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct qmp_combo *qmp = typec_mux_get_drvdata(mux);
-	const struct qmp_phy_cfg *cfg = qmp->cfg;
 	enum qmpphy_mode new_mode;
 	unsigned int svid;
 
@@ -4893,55 +4949,21 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 	}
 
 	if (new_mode == qmp->qmpphy_mode) {
+		qmp->mode_pending = false;
 		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
 		return 0;
 	}
 
 	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+		/* Applied from qmp_combo_dp_power_off() */
+		qmp->mode_pending = true;
+		qmp->pending_mode = new_mode;
 		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
 		return 0;
 	}
 
-	dev_dbg(qmp->dev, "typec_mux_set: switching from qmpphy mode %d to %d\n",
-		qmp->qmpphy_mode, new_mode);
-
-	qmp->qmpphy_mode = new_mode;
-
-	/* The PIPE clock goes away with the USB lanes: switch the controller first */
-	if (new_mode == QMPPHY_MODE_DP_ONLY)
-		qmp_combo_pipe_set(false);
-
-	if (qmp->init_count) {
-		if (qmp->usb_init_count)
-			qmp_combo_usb_power_off(qmp->usb_phy);
-
-		if (qmp->dp_init_count)
-			writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
-
-		qmp_combo_com_exit(qmp, true);
-
-		/* Now everything's powered down, power up the right PHYs */
-		qmp_combo_com_init(qmp, true);
-
-		if (new_mode == QMPPHY_MODE_DP_ONLY) {
-			if (qmp->usb_init_count)
-				qmp->usb_init_count--;
-		}
-
-		if (new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_USB3_ONLY) {
-			qmp_combo_usb_power_on(qmp->usb_phy);
-			if (!qmp->usb_init_count)
-				qmp->usb_init_count++;
-		}
-
-		if (new_mode == QMPPHY_MODE_DP_ONLY || new_mode == QMPPHY_MODE_USB3DP) {
-			if (qmp->dp_init_count)
-				cfg->dp_aux_init(qmp);
-		}
-	}
-
-	if (new_mode != QMPPHY_MODE_DP_ONLY)
-		qmp_combo_pipe_set(true);
+	qmp->mode_pending = false;
+	qmp_combo_set_mode_locked(qmp, new_mode);
 
 	return 0;
 }
