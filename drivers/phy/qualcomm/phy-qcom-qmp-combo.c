@@ -4922,7 +4922,14 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 	else
 		svid = 0;
 
-	if (svid == USB_TYPEC_DP_SID) {
+	if (svid == USB_TYPEC_DP_SID && state->mode < TYPEC_STATE_MODAL) {
+		/*
+		 * DP alt mode entered but no pin assignment yet: no DP lanes
+		 * are in use. Starting the USB3+DP configuration here only to
+		 * switch again a few ms later makes the USB PHY time out.
+		 */
+		new_mode = QMPPHY_MODE_USB3_ONLY;
+	} else if (svid == USB_TYPEC_DP_SID) {
 		switch (state->mode) {
 		/* DP Only */
 		case TYPEC_DP_STATE_C:
