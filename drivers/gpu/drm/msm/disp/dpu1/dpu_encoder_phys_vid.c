@@ -3,6 +3,7 @@
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+#include <linux/moduleparam.h>
 #include "dpu_encoder_phys.h"
 #include "dpu_hw_interrupts.h"
 #include "dpu_hw_merge3d.h"
@@ -40,6 +41,11 @@ static bool dpu_encoder_phys_vid_is_master(
 
 	return ret;
 }
+
+extern unsigned int dp_dsc_htrim;
+static unsigned int dpu_dp_dsc_halfclk;
+module_param(dpu_dp_dsc_halfclk, uint, 0644);
+MODULE_PARM_DESC(dpu_dp_dsc_halfclk, "DP+DSC: INTF timing for the halved DP stream clock");
 
 static void drm_mode_to_intf_timing_params(
 		const struct dpu_encoder_phys *phys_enc,
@@ -133,6 +139,22 @@ static void drm_mode_to_intf_timing_params(
 
 		/* horizontal timings stay at the wide bus halved values */
 		timing->dce_bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
+
+		/* INTF on half the clock, see dp_dsc_halfclk */
+		if (dpu_dp_dsc_halfclk) {
+			timing->width = timing->width >> 1;
+			timing->xres = timing->xres >> 1;
+			timing->h_back_porch = timing->h_back_porch >> 1;
+			timing->h_front_porch = timing->h_front_porch >> 1;
+			timing->hsync_pulse_width = timing->hsync_pulse_width >> 1;
+		}
+
+		/* shorter INTF active, see dp_dsc_htrim */
+		if (dp_dsc_htrim && timing->wide_bus_en &&
+		    timing->xres > DIV_ROUND_UP(timing->dce_bytes_per_line, 6) + dp_dsc_htrim + 16) {
+			timing->width -= dp_dsc_htrim;
+			timing->xres -= dp_dsc_htrim;
+		}
 	}
 
 	if (phys_enc->hw_intf->cap->type != INTF_DP && timing->compression_en) {

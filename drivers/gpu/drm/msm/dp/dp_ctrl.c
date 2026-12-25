@@ -1728,6 +1728,29 @@ static unsigned int dp_dsc_order;
 module_param(dp_dsc_order, uint, 0644);
 MODULE_PARM_DESC(dp_dsc_order, "DSC enable order: 0 after video starts, 1 before");
 
+/*
+ * With DSC, run the DP stream clock (and the DPU INTF, see
+ * dpu_dp_dsc_halfclk) at half of the wide bus rate, since only half the data
+ * per line remains. dp_dsc_halfclk_dto: 0 DTO off, 1 DTO 1/1, 2 keep 1/2.
+ */
+static unsigned int dp_dsc_halfclk;
+module_param(dp_dsc_halfclk, uint, 0644);
+MODULE_PARM_DESC(dp_dsc_halfclk, "DSC: halve the DP stream clock (pair with dpu_dp_dsc_halfclk)");
+static unsigned int dp_dsc_halfclk_dto = 1;
+module_param(dp_dsc_halfclk_dto, uint, 0644);
+MODULE_PARM_DESC(dp_dsc_halfclk_dto, "DTO in halfclk mode: 0 off, 1 1/1, 2 1/2");
+
+/*
+ * With DSC only ~half of each wide bus line carries data, so the
+ * INTF active width can lose some clocks. dp_dsc_htrim removes that many
+ * clocks per line from the INTF (see dpu_encoder_phys_vid.c) and the DP
+ * stream clock drops by the same ratio, so the line time is unchanged. MSA
+ * still advertises the real mode. Lets 4K160 fit under the 675MHz MND cap.
+ */
+unsigned int dp_dsc_htrim;
+module_param(dp_dsc_htrim, uint, 0644);
+MODULE_PARM_DESC(dp_dsc_htrim, "DSC: wide bus clocks removed per line from INTF active, stream clock scaled");
+
 #define DP_MAINLINK_FEC_BITS	(BIT(12) | BIT(22) | BIT(23) | BIT(24) | BIT(25))
 
 static void msm_dp_ctrl_host_fec(struct msm_dp_ctrl_private *ctrl, bool enable)
@@ -1881,7 +1904,17 @@ static void msm_dp_ctrl_dsc_setup(struct msm_dp_ctrl_private *ctrl,
 	reg |= bytes_in_slice << 16;
 	msm_dp_write_link(ctrl, REG_DP_COMPRESSION_MODE_CTRL, reg);
 
-	msm_dp_panel_config_dsc_dto(panel, pclk_per_line, dto_n, dto_d);
+	if (dp_dsc_halfclk) {
+		if (dp_dsc_halfclk_dto == 1) {
+			dto_n = 1; dto_d = 1;
+		}
+		if (dp_dsc_halfclk_dto == 0)
+			msm_dp_panel_clear_dsc_dto(panel);
+		else
+			msm_dp_panel_config_dsc_dto(panel, pclk_per_line, dto_n, dto_d);
+	} else {
+		msm_dp_panel_config_dsc_dto(panel, pclk_per_line, dto_n, dto_d);
+	}
 	msm_dp_ctrl_dsc_write_pps(ctrl, panel);
 
 	drm_dbg_dp(ctrl->drm_dev, "dsc: comp_ctrl=0x%x dto=%u/%u count=%u eol=%u\n",
@@ -2782,6 +2815,16 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 
 	if (msm_dp_ctrl->wide_bus_en || panel->msm_dp_mode.out_fmt_is_yuv_420)
 		pixel_rate >>= 1;
+	if (msm_dp_ctrl->wide_bus_en && panel->msm_dp_mode.out_fmt_is_yuv_420)
+		pixel_rate >>= 1;
+	if (panel->dsc_active && dp_dsc_halfclk)
+		pixel_rate >>= 1;
+	if (panel->dsc_active && dp_dsc_htrim && msm_dp_ctrl->wide_bus_en) {
+		u32 ht = panel->msm_dp_mode.drm_mode.htotal / 2;
+
+		if (dp_dsc_htrim < ht / 4)
+			pixel_rate = div_u64((u64)pixel_rate * (ht - dp_dsc_htrim), ht);
+	}
 
 	drm_dbg_dp(ctrl->drm_dev, "pixel_rate=%lu\n", pixel_rate);
 

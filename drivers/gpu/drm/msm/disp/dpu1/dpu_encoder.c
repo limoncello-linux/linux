@@ -241,7 +241,7 @@ u32 dpu_encoder_get_drm_fmt(struct dpu_encoder_phys *phys_enc)
 	info = &dpu_enc->connector->display_info;
 	mode = &phys_enc->cached_mode;
 
-	if (drm_mode_is_420_only(info, mode))
+	if (msm_dp_mode_is_420(info, mode))
 		return DRM_FORMAT_YUV420;
 
 	return DRM_FORMAT_RGB888;
@@ -723,7 +723,7 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 		if (fb && MSM_FORMAT_IS_YUV(msm_framebuffer_format(fb)))
 			topology->num_cdm++;
 	} else if (disp_info->intf_type == INTF_DP) {
-		if (drm_mode_is_420_only(&connector->display_info, adj_mode))
+		if (msm_dp_mode_is_420(&connector->display_info, adj_mode))
 			topology->num_cdm++;
 	}
 }

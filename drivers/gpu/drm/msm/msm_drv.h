@@ -358,6 +358,8 @@ void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp_displa
 bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 			       const struct drm_display_mode *mode);
 bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
+bool msm_dp_mode_is_420(const struct drm_display_info *info,
+			const struct drm_display_mode *mode);
 bool msm_dp_get_dsc_config(struct msm_dp *dp_display,
 			   const struct drm_display_mode *mode,
 			   struct drm_dsc_config *dsc);
@@ -386,6 +388,12 @@ static inline bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 					     const struct drm_display_mode *mode)
 {
 	return false;
+}
+
+static inline bool msm_dp_mode_is_420(const struct drm_display_info *info,
+				      const struct drm_display_mode *mode)
+{
+	return drm_mode_is_420_only(info, mode);
 }
 
 static inline bool msm_dp_wide_bus_available(const struct msm_dp *dp_display)

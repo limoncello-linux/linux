@@ -6,6 +6,7 @@
 #include "dp_panel.h"
 #include <drm/display/drm_dsc_helper.h>
 #include "dp_reg.h"
+#include "msm_drv.h"
 #include "dp_utils.h"
 
 #include <drm/drm_connector.h>
@@ -813,7 +814,7 @@ int msm_dp_panel_init_panel_info(struct msm_dp_panel *msm_dp_panel,
 	msm_dp_panel->msm_dp_mode.h_active_low =
 		!!(adjusted_mode->flags & DRM_MODE_FLAG_NHSYNC);
 	msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 =
-		drm_mode_is_420_only(&msm_dp_panel->connector->display_info, adjusted_mode) &&
+		msm_dp_mode_is_420(&msm_dp_panel->connector->display_info, adjusted_mode) &&
 		msm_dp_panel->vsc_sdp_supported;
 
 	drm_mode = &msm_dp_panel->msm_dp_mode.drm_mode;

@@ -52,6 +52,27 @@ static unsigned int dp_dsc;
 module_param(dp_dsc, uint, 0644);
 MODULE_PARM_DESC(dp_dsc, "DSC over DP: 0 off, 1 when 8bpc does not fit, 2 always");
 
+/*
+ * Send modes at or above dp_force_420_khz as YCbCr 4:2:0 even if
+ * the EDID does not list them as 420 only. dp_420_widebus keeps the wide bus
+ * on top of 420 (4 pixels per stream clock).
+ */
+static unsigned int dp_force_420_khz;
+module_param(dp_force_420_khz, uint, 0644);
+MODULE_PARM_DESC(dp_force_420_khz, "send modes with clock >= this as YUV420 (0 = off)");
+unsigned int dp_420_widebus;
+module_param(dp_420_widebus, uint, 0644);
+MODULE_PARM_DESC(dp_420_widebus, "keep wide bus with YUV420");
+
+bool msm_dp_mode_is_420(const struct drm_display_info *info,
+			const struct drm_display_mode *mode)
+{
+	if (drm_mode_is_420_only(info, mode))
+		return true;
+	return dp_force_420_khz && mode->clock >= dp_force_420_khz &&
+	       mode->hdisplay >= 1920;
+}
+
 static unsigned int dp_dsc_bpp = 12;
 module_param(dp_dsc_bpp, uint, 0644);
 MODULE_PARM_DESC(dp_dsc_bpp, "DSC target bits per pixel (12 or 8, 8bpc source)");
@@ -725,7 +746,7 @@ static bool msm_dp_display_dsc_for_mode(struct msm_dp_display_private *dp,
 	if (dp_dsc_bpp != 8 && dp_dsc_bpp != 12)
 		return false;
 	if (!panel->connector ||
-	    drm_mode_is_420_only(&panel->connector->display_info, mode))
+	    msm_dp_mode_is_420(&panel->connector->display_info, mode))
 		return false;
 	if (dp_dsc == 1 && (u64)mode->clock * 24 <= link_kbps)
 		return false;
@@ -770,7 +791,7 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 
 	/* populate wide_bus_support to different layers */
 	dp->ctrl->wide_bus_en =
-		msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 ? false : dp->wide_bus_supported;
+		(msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 && !dp_420_widebus) ? false : dp->wide_bus_supported;
 	return 0;
 }
 
@@ -924,7 +945,7 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
 	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 	link_info = &msm_dp_display->panel->link_info;
 
-	is_yuv_420 = drm_mode_is_420_only(&dp->connector->display_info, mode);
+	is_yuv_420 = msm_dp_mode_is_420(&dp->connector->display_info, mode);
 
 	/*
 	 * YUV 420 is carried over DP by signalling the colorimetry through a
@@ -936,6 +957,8 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
 	link_pclk_khz = is_yuv_420 ? mode_pclk_khz / 2 : mode_pclk_khz;
 
 	if (is_yuv_420 || msm_dp_display->wide_bus_supported)
+		mode_pclk_khz /= 2;
+	if (is_yuv_420 && dp_420_widebus && msm_dp_display->wide_bus_supported)
 		mode_pclk_khz /= 2;
 
 	if (mode_pclk_khz > dp_max_pixel_clk_khz)
@@ -1531,7 +1554,7 @@ bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
 	if (dp->panel && dp->panel->dsc_active)
 		return true;
 
-	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
+	return msm_dp_mode_is_420(&msm_dp_display->connector->display_info, mode);
 }
 
 bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
@@ -1540,7 +1563,7 @@ bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
 
 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
 
-	if (dp->panel->msm_dp_mode.out_fmt_is_yuv_420)
+	if (dp->panel->msm_dp_mode.out_fmt_is_yuv_420 && !dp_420_widebus)
 		return false;
 
 	return dp->wide_bus_supported;
