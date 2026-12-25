@@ -280,7 +280,13 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	if (rc)
 		goto end;
 
-	drm_edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
+	/* Some sinks are not ready to answer DDC right after HPD, retry a few times */
+	for (int i = 0; i < 3; i++) {
+		drm_edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
+		if (drm_edid)
+			break;
+		msleep(50);
+	}
 	drm_edid_connector_update(connector, drm_edid);
 
 	if (!drm_edid) {
@@ -803,6 +809,9 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
 int msm_dp_display_get_modes(struct msm_dp *dp)
 {
 	struct msm_dp_display_private *msm_dp_display;
+	struct drm_connector *connector;
+	const struct drm_edid *drm_edid;
+	int count;
 
 	if (!dp) {
 		DRM_ERROR("invalid params\n");
@@ -810,8 +819,24 @@ int msm_dp_display_get_modes(struct msm_dp *dp)
 	}
 
 	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+	connector = msm_dp_display->panel->connector;
 
-	return drm_edid_connector_add_modes(msm_dp_display->panel->connector);
+	count = drm_edid_connector_add_modes(connector);
+	if (count || dp->is_edp)
+		return count;
+
+	/*
+	 * The EDID read at HPD time failed, so there are no modes. Read it
+	 * again now instead of falling back to the 1024x768 noedid modes.
+	 */
+	drm_edid = drm_edid_read_ddc(connector, &msm_dp_display->aux->ddc);
+	if (!drm_edid)
+		return 0;
+
+	drm_edid_connector_update(connector, drm_edid);
+	drm_edid_free(drm_edid);
+
+	return drm_edid_connector_add_modes(connector);
 }
 
 bool msm_dp_display_check_video_test(struct msm_dp *dp)
