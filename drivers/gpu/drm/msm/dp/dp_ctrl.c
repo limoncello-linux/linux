@@ -1757,10 +1757,15 @@ static void msm_dp_ctrl_host_fec(struct msm_dp_ctrl_private *ctrl, bool enable)
 {
 	u32 reg = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
 
+	/*
+	 * Clear all of the FEC related bits on disable, including the
+	 * sequencing and boundary bits a DSC mode sets, so the next
+	 * uncompressed 30 bpp mode starts from a clean state.
+	 */
 	if (enable)
 		reg |= DP_MAINLINK_FEC_BITS;
 	else
-		reg &= ~BIT(12);
+		reg &= ~DP_MAINLINK_FEC_BITS;
 	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, reg);
 	wmb();
 }
@@ -1931,6 +1936,13 @@ static int msm_dp_ctrl_setup_main_link(struct msm_dp_ctrl_private *ctrl,
 
 	/* FEC has to be armed on the sink before link training */
 	msm_dp_ctrl_host_fec(ctrl, false);
+	/*
+	 * Take the sink out of DSC before training; DSC modes turn it back on
+	 * after the video starts, so an uncompressed stream always starts with
+	 * DSC off.
+	 */
+	if (panel->dsc_dpcd[0] & DP_DSC_DECOMPRESSION_IS_SUPPORTED)
+		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
 	if (panel->fec_cap & DP_FEC_CAPABLE)
 		drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_CONFIGURATION,
 				   panel->dsc_active ? DP_FEC_READY : 0);
@@ -2921,6 +2933,14 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
 
 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
 	phy = ctrl->phy;
+
+	if (panel->dsc_active) {
+		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
+		if (panel->fec_cap & DP_FEC_CAPABLE)
+			drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_CONFIGURATION, 0);
+		/* p0 (DTO) is clocked by the stream clock, already off here */
+		msm_dp_ctrl_host_fec(ctrl, false);
+	}
 
 	msm_dp_panel_disable_vsc_sdp(panel);
 

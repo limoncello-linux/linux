@@ -245,6 +245,8 @@ struct msm_dp_display_private {
 	/* state variables */
 	bool core_initialized;
 	bool phy_initialized;
+	/* sink put in D3 when a DSC stream went down, wake it before training */
+	bool sink_d3_after_dsc;
 	bool audio_supported;
 
 	struct mutex plugged_lock;
@@ -881,6 +883,12 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 		force_link_train = true;
 	}
 
+	if (dp->sink_d3_after_dsc) {
+		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
+		usleep_range(2000, 3000);
+		dp->sink_d3_after_dsc = false;
+	}
+
 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
 	if (rc) {
 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
@@ -964,6 +972,16 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp,
 	/* dongle is still connected but sinks are disconnected */
 	if (dp->link->sink_count == 0)
 		msm_dp_link_psm_config(dp->link, &msm_dp_panel->link_info, true);
+
+	/*
+	 * Leaving a DSC stream: power cycle the sink receiver so the next
+	 * uncompressed mode of the same size starts with DSC off. D3 now, D0
+	 * again in prepare_link().
+	 */
+	if (dp->link->sink_count && msm_dp_panel->dsc_active) {
+		msm_dp_link_psm_config(dp->link, &msm_dp_panel->link_info, true);
+		dp->sink_d3_after_dsc = true;
+	}
 
 	msm_dp_ctrl_off_link(dp->ctrl, msm_dp_panel);
 
