@@ -2597,6 +2597,7 @@ struct qmp_combo {
 	struct phy_configure_opts_dp dp_opts;
 	unsigned int dp_init_count;
 	bool dp_powered_on;
+	bool orientation_pending;
 
 	struct clk_fixed_rate pipe_clk_fixed;
 	struct clk_hw dp_link_hw;
@@ -4198,6 +4199,8 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 	return 0;
 }
 
+static void qmp_combo_reinit_locked(struct qmp_combo *qmp);
+
 static int qmp_combo_dp_power_off(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
@@ -4208,6 +4211,12 @@ static int qmp_combo_dp_power_off(struct phy *phy)
 	writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
 
 	qmp->dp_powered_on = false;
+
+	if (qmp->orientation_pending) {
+		qmp->orientation_pending = false;
+		dev_info(qmp->dev, "applying deferred orientation switch\n");
+		qmp_combo_reinit_locked(qmp);
+	}
 
 	mutex_unlock(&qmp->phy_mutex);
 
@@ -4772,12 +4781,29 @@ static int qmp_combo_register_clocks(struct qmp_combo *qmp, struct device_node *
 	return devm_add_action_or_reset(qmp->dev, phy_clk_release_provider, dp_np);
 }
 
+static void qmp_combo_reinit_locked(struct qmp_combo *qmp)
+{
+	const struct qmp_phy_cfg *cfg = qmp->cfg;
+
+	if (!qmp->init_count)
+		return;
+
+	if (qmp->usb_init_count)
+		qmp_combo_usb_power_off(qmp->usb_phy);
+	qmp_combo_com_exit(qmp, true);
+
+	qmp_combo_com_init(qmp, true);
+	if (qmp->usb_init_count)
+		qmp_combo_usb_power_on(qmp->usb_phy);
+	if (qmp->dp_init_count)
+		cfg->dp_aux_init(qmp);
+}
+
 #if IS_ENABLED(CONFIG_TYPEC)
 static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 				      enum typec_orientation orientation)
 {
 	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
-	const struct qmp_phy_cfg *cfg = qmp->cfg;
 
 	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
 		return 0;
@@ -4785,16 +4811,17 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 	mutex_lock(&qmp->phy_mutex);
 	qmp->orientation = orientation;
 
-	if (qmp->init_count) {
-		if (qmp->usb_init_count)
-			qmp_combo_usb_power_off(qmp->usb_phy);
-		qmp_combo_com_exit(qmp, true);
-
-		qmp_combo_com_init(qmp, true);
-		if (qmp->usb_init_count)
-			qmp_combo_usb_power_on(qmp->usb_phy);
-		if (qmp->dp_init_count)
-			cfg->dp_aux_init(qmp);
+	/*
+	 * The COM block is reset only while the DP PHY is off, since the DP PHY
+	 * drives the link and pixel clocks (for example when a DP monitor is
+	 * plugged in the other way round). Defer until it is powered off.
+	 */
+	if (qmp->dp_powered_on) {
+		qmp->orientation_pending = true;
+		dev_info(qmp->dev, "DP PHY in use, deferring orientation switch\n");
+	} else {
+		qmp->orientation_pending = false;
+		qmp_combo_reinit_locked(qmp);
 	}
 	mutex_unlock(&qmp->phy_mutex);
 
