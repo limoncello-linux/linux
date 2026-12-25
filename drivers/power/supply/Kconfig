@@ -1237,4 +1237,12 @@ config BATTERY_QCOM_FG
 	  adds support for battery fuel gauging and state of charge of
 	  battery connected to the fuel gauge.
 
+
+config CHARGER_MP2762
+	tristate "MPS MP2762A/MP2650 2S charger"
+	depends on I2C
+	help
+	  Driver for the MPS MP2762A/MP2650 2-cell buck-boost charger found in
+	  OnePlus 8T and 9R. Provides adjustable float voltage, charge_behaviour
+	  and in-kernel charge start/end thresholds based on the fuel gauge.
 endif # POWER_SUPPLY
