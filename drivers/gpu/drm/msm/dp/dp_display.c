@@ -60,13 +60,56 @@ static char *dp_extra_refresh = "";
 module_param(dp_extra_refresh, charp, 0644);
 MODULE_PARM_DESC(dp_extra_refresh, "extra refresh rates for the largest DP mode, e.g. 100,120");
 
+/*
+ * One extra mode for the largest size with hand-picked totals,
+ * "htotal,vtotal,hz", e.g. 3896,2180,160. Front porch/sync are kept small
+ * (h 8/32, v 3/5) and the rest goes to the back porch.
+ */
+static char *dp_tight_mode = "";
+module_param(dp_tight_mode, charp, 0644);
+MODULE_PARM_DESC(dp_tight_mode, "extra mode htotal,vtotal,hz[,hfp,hsw,vfp,vsw] for the largest DP size");
+
+static void msm_dp_add_tight_mode(struct drm_connector *connector,
+				  const struct drm_display_mode *best)
+{
+	struct drm_display_mode *nm;
+	unsigned int ht, vt, hz, hfp = 8, hsw = 32, vfp = 3, vsw = 5;
+	int n;
+
+	if (!dp_tight_mode || !*dp_tight_mode)
+		return;
+	n = sscanf(dp_tight_mode, "%u,%u,%u,%u,%u,%u,%u", &ht, &vt, &hz, &hfp, &hsw, &vfp, &vsw);
+	if (n != 3 && n != 7)
+		return;
+	if (ht < best->hdisplay + hfp + hsw + 1 || vt < best->vdisplay + vfp + vsw + 1 ||
+	    hz < 24 || hz > 500 || !hsw || !vsw)
+		return;
+
+	nm = drm_mode_duplicate(connector->dev, best);
+	if (!nm)
+		return;
+	nm->htotal = ht;
+	nm->hsync_start = nm->hdisplay + hfp;
+	nm->hsync_end = nm->hsync_start + hsw;
+	nm->vtotal = vt;
+	nm->vsync_start = nm->vdisplay + vfp;
+	nm->vsync_end = nm->vsync_start + vsw;
+	nm->clock = DIV_ROUND_CLOSEST_ULL((u64)ht * vt * hz, 1000);
+	nm->type = DRM_MODE_TYPE_DRIVER;
+	drm_mode_set_name(nm);
+	drm_mode_probed_add(connector, nm);
+	pr_info("msm_dp: tight mode %ux%u htot %u vtot %u @%u clock %d\n",
+		nm->hdisplay, nm->vdisplay, ht, vt, hz, nm->clock);
+}
+
 static void msm_dp_add_extra_refresh_modes(struct drm_connector *connector)
 {
 	struct drm_display_mode *m, *best = NULL;
 	char buf[64], *p, *tok;
 	int count = 0;
 
-	if (!dp_extra_refresh || !*dp_extra_refresh)
+	if ((!dp_extra_refresh || !*dp_extra_refresh) &&
+	    (!dp_tight_mode || !*dp_tight_mode))
 		return;
 
 	list_for_each_entry(m, &connector->probed_modes, head) {
@@ -77,6 +120,8 @@ static void msm_dp_add_extra_refresh_modes(struct drm_connector *connector)
 	}
 	if (!best)
 		return;
+
+	msm_dp_add_tight_mode(connector, best);
 
 	strscpy(buf, dp_extra_refresh, sizeof(buf));
 	p = buf;
