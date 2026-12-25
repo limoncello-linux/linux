@@ -401,6 +401,15 @@ bool msm_dp_panel_dsc_compute(struct msm_dp_panel *msm_dp_panel,
 	return true;
 }
 
+/*
+ * Cap the colour depth sent over DP. DSC runs from an 8 bpc source, and
+ * msm.dp_max_bpc=8 keeps the uncompressed modes at the same depth, so a
+ * switch between DSC and uncompressed 4K modes keeps the bit depth.
+ */
+static unsigned int dp_max_bpc;
+module_param(dp_max_bpc, uint, 0644);
+MODULE_PARM_DESC(dp_max_bpc, "limit DP bits per colour (0 = no limit, e.g. 8)");
+
 u32 msm_dp_panel_get_mode_bpp(struct msm_dp_panel *msm_dp_panel,
 		u32 mode_edid_bpp, u32 mode_pclk_khz)
 {
@@ -413,6 +422,9 @@ u32 msm_dp_panel_get_mode_bpp(struct msm_dp_panel *msm_dp_panel,
 	}
 
 	panel = container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+
+	if (dp_max_bpc >= 6 && mode_edid_bpp > dp_max_bpc * 3)
+		mode_edid_bpp = dp_max_bpc * 3;
 
 	if (msm_dp_panel->video_test)
 		bpp = msm_dp_link_bit_depth_to_bpp(
