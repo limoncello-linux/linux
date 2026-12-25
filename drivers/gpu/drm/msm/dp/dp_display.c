@@ -165,6 +165,67 @@ static void msm_dp_add_extra_refresh_modes(struct drm_connector *connector)
 	}
 }
 
+/*
+ * Keep one mode per size and whole refresh rate (59.94/59.997/60 -> 60,
+ * 143.988/144 -> 144): the one closest to the whole number, ties to the
+ * lower pixel clock. The preferred flag moves to the survivor.
+ */
+static bool dp_dedup_modes = true;
+module_param(dp_dedup_modes, bool, 0644);
+MODULE_PARM_DESC(dp_dedup_modes, "drop DP modes that only differ by a fraction of a Hz (default on)");
+
+static u64 msm_dp_mode_mhz(const struct drm_display_mode *m)
+{
+	u64 den = (u64)m->htotal * m->vtotal;
+
+	return den ? div64_u64((u64)m->clock * 1000000ULL, den) : 0;
+}
+
+static bool msm_dp_mode_better(const struct drm_display_mode *a,
+			       const struct drm_display_mode *b, unsigned int hz)
+{
+	u64 ta = hz * 1000ULL, ma = msm_dp_mode_mhz(a), mb = msm_dp_mode_mhz(b);
+	u64 da = ma > ta ? ma - ta : ta - ma, db = mb > ta ? mb - ta : ta - mb;
+
+	if (da != db)
+		return da < db;
+	return a->clock < b->clock;
+}
+
+static void msm_dp_dedup_modes(struct drm_connector *connector)
+{
+	struct drm_display_mode *a, *b, *tmp;
+
+	if (!dp_dedup_modes)
+		return;
+
+	list_for_each_entry(a, &connector->probed_modes, head) {
+		unsigned int hz = drm_mode_vrefresh(a);
+
+		list_for_each_entry_safe(b, tmp, &connector->probed_modes, head) {
+			struct drm_display_mode *drop;
+
+			if (b == a || b->hdisplay != a->hdisplay ||
+			    b->vdisplay != a->vdisplay || drm_mode_vrefresh(b) != hz ||
+			    (b->flags & DRM_MODE_FLAG_INTERLACE) !=
+			    (a->flags & DRM_MODE_FLAG_INTERLACE))
+				continue;
+			if (!msm_dp_mode_better(a, b, hz)) {
+				/* b wins: take its timing into a, drop b */
+				u32 type = a->type | (b->type & DRM_MODE_TYPE_PREFERRED);
+
+				drm_mode_copy(a, b);
+				a->type = type;
+			} else {
+				a->type |= b->type & DRM_MODE_TYPE_PREFERRED;
+			}
+			drop = b;
+			list_del(&drop->head);
+			drm_mode_destroy(connector->dev, drop);
+		}
+	}
+}
+
 #define HPD_STRING_SIZE 30
 
 enum {
@@ -996,8 +1057,11 @@ int msm_dp_display_get_modes(struct msm_dp *dp)
 	connector = msm_dp_display->panel->connector;
 
 	count = drm_edid_connector_add_modes(connector);
-	if (count && !dp->is_edp)
+	if (count && !dp->is_edp) {
 		msm_dp_add_extra_refresh_modes(connector);
+		msm_dp_dedup_modes(connector);
+		count = list_count_nodes(&connector->probed_modes);
+	}
 	if (count || dp->is_edp)
 		return count;
 
